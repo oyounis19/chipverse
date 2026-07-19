@@ -5,7 +5,6 @@ import re
 import subprocess
 import tempfile
 import threading
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -33,13 +32,14 @@ def sample_kv(url, stop, out):
         stop.wait(1.0)
 
 
-def bench_point(model, url, in_len, out_len, concurrency):
+def bench_point(model, url, backend, endpoint, in_len, out_len, concurrency):
     """Run one `vllm bench serve` point; return parsed metrics (+ KV) or None."""
     n_prompts = max(32, min(concurrency * 8, 256))
     tmp = Path(tempfile.gettempdir()) / f"vllm_bench_{os.getpid()}_{concurrency}.json"
     cmd = [
         "vllm", "bench", "serve",
-        "--backend", "vllm",
+        "--backend", backend,
+        "--endpoint", endpoint,
         "--model", model,
         "--base-url", url,
         "--dataset-name", "random",
@@ -110,28 +110,53 @@ def gpu_info():
         return "unknown"
 
 
-def benchmark(model, url, shapes, concurrency, sla_ttft, sla_toks, outdir):
+def served_model(url):
+    """Ask the server which model id it actually serves (avoids model-name 404s)."""
+    r = requests.get(f"{url}/v1/models", timeout=5)
+    r.raise_for_status()
+    data = r.json().get("data") or []
+    if not data:
+        raise SystemExit(f"No model loaded at {url}. Start one, e.g.: vllm serve <model>")
+    return data[0]["id"]
+
+
+def choose_endpoint(url, model):
+    """Pick the request path the server accepts: prefer /v1/completions, else chat."""
+    try:
+        r = requests.post(f"{url}/v1/completions",
+                          json={"model": model, "prompt": "hi", "max_tokens": 1},
+                          timeout=15)
+        if r.status_code == 200:
+            return "vllm", "/v1/completions"
+        print(f"  /v1/completions -> HTTP {r.status_code}; falling back to chat endpoint")
+    except Exception as e:
+        print(f"  /v1/completions probe failed ({e}); falling back to chat endpoint")
+    return "openai-chat", "/v1/chat/completions"
+
+
+def benchmark(model, url, backend, endpoint, shapes, concurrency, sla_ttft, sla_toks, outdir):
     """Sweep every shape x concurrency and write one markdown report."""
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     print(f"Benchmarking {model} @ {url}  ({gpu_info()})")
 
-    lines = [
+    header = [
         f"# Benchmark: {model}",
         "",
         f"- **Server:** {url}",
         f"- **GPU:** {gpu_info()}",
         f"- **When:** {datetime.now().isoformat(timespec='seconds')}",
+        f"- **Endpoint:** {backend} {endpoint}",
         f"- **SLA for max users:** TTFT p90 <= {sla_ttft}s AND >= {sla_toks} tok/s/user",
         "",
     ]
-    max_users = []
+    max_users, body = [], []
 
     for name, in_len, out_len in shapes:
         print(f"\n[{name}] {in_len} in / {out_len} out")
         rows, best = [], 0
         for c in concurrency:
             print(f"  c={c} ...", flush=True)
-            r = bench_point(model, url, in_len, out_len, c)
+            r = bench_point(model, url, backend, endpoint, in_len, out_len, c)
             if r is None:
                 break
             met_sla = (r["ttft_p90"] is not None
@@ -154,7 +179,7 @@ def benchmark(model, url, shapes, concurrency, sla_ttft, sla_toks, outdir):
                 break
 
         max_users.append([name, f"{in_len}/{out_len}", best])
-        lines += [
+        body += [
             f"## {name}  ({in_len} in / {out_len} out)",
             "",
             md_table(
@@ -165,7 +190,7 @@ def benchmark(model, url, shapes, concurrency, sla_ttft, sla_toks, outdir):
         ]
 
     summary = md_table(["shape", "in/out", "max users @ SLA"], max_users)
-    lines[6:6] = ["## Max concurrent users under SLA", "", summary, ""]
+    lines = header + ["## Max concurrent users under SLA", "", summary, ""] + body
 
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -183,9 +208,11 @@ def parse_shape(s):
 
 def main():
     ap = argparse.ArgumentParser(description="Benchmark a running vLLM server.")
-    ap.add_argument("--model", required=True,
-                    help="model id as served (matches the vllm serve arg)")
+    ap.add_argument("--model", default=None,
+                    help="override the model id sent in requests (default: auto from /v1/models)")
     ap.add_argument("--url", default="http://localhost:8000", help="vLLM base URL")
+    ap.add_argument("--endpoint", default=None,
+                    help="force a path, e.g. /v1/chat/completions (default: auto-detect)")
     ap.add_argument("--concurrency", type=int, nargs="+", default=CONCURRENCY)
     ap.add_argument("--shapes", nargs="+", default=None,
                     help="name:in:out (e.g. chat:256:256). Default: chat/assistant/rag")
@@ -194,8 +221,27 @@ def main():
     ap.add_argument("--outdir", default="reports")
     args = ap.parse_args()
 
+    url = args.url.rstrip("/")
+    try:
+        served = served_model(url)
+    except SystemExit:
+        raise
+    except Exception as e:
+        raise SystemExit(f"Can't reach a vLLM server at {url} ({e}). "
+                         f"Serve a model first, e.g.: vllm serve Qwen/Qwen3-8B")
+    model = args.model or served
+    if args.model and args.model != served:
+        print(f"note: --model '{args.model}' != served id '{served}' -- using what you passed.")
+
+    if args.endpoint:
+        endpoint = args.endpoint
+        backend = "openai-chat" if "chat" in args.endpoint else "vllm"
+    else:
+        backend, endpoint = choose_endpoint(url, model)
+    print(f"model={model}  backend={backend}  endpoint={endpoint}")
+
     shapes = [parse_shape(s) for s in args.shapes] if args.shapes else SHAPES
-    benchmark(args.model, args.url.rstrip("/"), shapes, args.concurrency,
+    benchmark(model, url, backend, endpoint, shapes, args.concurrency,
               args.sla_ttft, args.sla_toks, args.outdir)
 
 
